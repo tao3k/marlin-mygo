@@ -43,6 +43,7 @@ func readClipboardPlatform(ctx context.Context) (AttachmentInput, bool, error) {
 	if err != nil {
 		return AttachmentInput{}, false, fmt.Errorf("composer: Windows clipboard requires powershell: %w", err)
 	}
+	policy := DefaultAttachmentPolicy()
 	tmp, err := os.CreateTemp("", "marlin-clip-*.png")
 	if err == nil {
 		tmpPath := tmp.Name()
@@ -56,15 +57,22 @@ if ($null -ne $img) {
   $img.Save(%q, [System.Drawing.Imaging.ImageFormat]::Png)
   Write-Output "ok"
 }`, tmpPath)
-		out, runErr := exec.CommandContext(ctx, ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script).Output()
+		out, runErr := readBoundedCommandOutput(ctx, 1024, ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script)
 		if runErr == nil && strings.TrimSpace(string(out)) == "ok" {
-			if data, rErr := os.ReadFile(tmpPath); rErr == nil && len(data) > 0 {
+			data, rErr := readBoundedFile(tmpPath, policy.MaxBinaryBytes)
+			if isAttachmentOversizeErr(rErr) {
+				return AttachmentInput{}, false, rErr
+			}
+			if rErr == nil && len(data) > 0 {
 				return AttachmentInput{Filename: "clipboard-screenshot.png", MIMEType: "image/png", Data: data}, true, nil
 			}
 		}
 	}
 
-	out, err := exec.CommandContext(ctx, ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", "Get-Clipboard -Raw").Output()
+	out, err := readBoundedCommandOutput(ctx, policy.MaxTextBytes, ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", "Get-Clipboard -Raw")
+	if isAttachmentOversizeErr(err) {
+		return AttachmentInput{}, false, err
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return AttachmentInput{}, false, ctx.Err()
