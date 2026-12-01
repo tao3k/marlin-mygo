@@ -54,6 +54,8 @@ end run`
 }
 
 func readClipboardPlatform(ctx context.Context) (AttachmentInput, bool, error) {
+	policy := DefaultAttachmentPolicy()
+
 	// 1. Prefer PNG image on the macOS pasteboard (e.g. Cmd+Ctrl+Shift+4 screenshots).
 	if _, err := exec.LookPath("osascript"); err == nil {
 		tmp, err := os.CreateTemp("", "marlin-clip-*.png")
@@ -79,9 +81,13 @@ on error
 	return "empty"
 end try
 end run`
-			out, runErr := exec.CommandContext(ctx, "osascript", "-e", script, "--", tmpPath).Output()
+			out, runErr := readBoundedCommandOutput(ctx, 1024, "osascript", "-e", script, "--", tmpPath)
 			if runErr == nil && strings.TrimSpace(string(out)) == "ok" {
-				if data, rErr := os.ReadFile(tmpPath); rErr == nil && len(data) > 0 {
+				data, rErr := readBoundedFile(tmpPath, policy.MaxBinaryBytes)
+				if isAttachmentOversizeErr(rErr) {
+					return AttachmentInput{}, false, rErr
+				}
+				if rErr == nil && len(data) > 0 {
 					return AttachmentInput{
 						Filename: "clipboard-screenshot.png",
 						MIMEType: "image/png",
@@ -92,9 +98,12 @@ end run`
 		}
 	}
 
-	// 2. Fallback to UTF-8 text snippet via pbpaste when user explicitly triggers Paste Attachment.
+	// 2. Fallback to UTF-8 text snippet via bounded pbpaste pipe.
 	if _, err := exec.LookPath("pbpaste"); err == nil {
-		out, err := exec.CommandContext(ctx, "pbpaste").Output()
+		out, err := readBoundedCommandOutput(ctx, policy.MaxTextBytes, "pbpaste")
+		if isAttachmentOversizeErr(err) {
+			return AttachmentInput{}, false, err
+		}
 		if err == nil && len(bytes.TrimSpace(out)) > 0 {
 			return AttachmentInput{
 				Filename: "clipboard-snippet.txt",

@@ -52,20 +52,39 @@ func pickFilesPlatform(ctx context.Context, opts NativePickerOptions) ([]string,
 }
 
 func readClipboardPlatform(ctx context.Context) (AttachmentInput, bool, error) {
-	// 1. Wayland wl-paste image/png -> X11 xclip image/png.
+	policy := DefaultAttachmentPolicy()
+
+	// 1. Wayland wl-paste image/png -> text/plain (bounded stdout pipe, fail-closed on oversize).
 	if _, err := exec.LookPath("wl-paste"); err == nil {
-		if data, err := exec.CommandContext(ctx, "wl-paste", "--no-newline", "--type", "image/png").Output(); err == nil && len(data) > 0 {
+		data, err := readBoundedCommandOutput(ctx, policy.MaxBinaryBytes, "wl-paste", "--no-newline", "--type", "image/png")
+		if isAttachmentOversizeErr(err) {
+			return AttachmentInput{}, false, err
+		}
+		if err == nil && len(data) > 0 {
 			return AttachmentInput{Filename: "clipboard-screenshot.png", MIMEType: "image/png", Data: data}, true, nil
 		}
-		if data, err := exec.CommandContext(ctx, "wl-paste", "--no-newline").Output(); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		data, err = readBoundedCommandOutput(ctx, policy.MaxTextBytes, "wl-paste", "--no-newline")
+		if isAttachmentOversizeErr(err) {
+			return AttachmentInput{}, false, err
+		}
+		if err == nil && len(bytes.TrimSpace(data)) > 0 {
 			return AttachmentInput{Filename: "clipboard-snippet.txt", MIMEType: "text/plain", Data: data}, true, nil
 		}
 	}
+	// 2. X11 xclip image/png -> text/plain (bounded stdout pipe, fail-closed on oversize).
 	if _, err := exec.LookPath("xclip"); err == nil {
-		if data, err := exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-t", "image/png", "-o").Output(); err == nil && len(data) > 0 {
+		data, err := readBoundedCommandOutput(ctx, policy.MaxBinaryBytes, "xclip", "-selection", "clipboard", "-t", "image/png", "-o")
+		if isAttachmentOversizeErr(err) {
+			return AttachmentInput{}, false, err
+		}
+		if err == nil && len(data) > 0 {
 			return AttachmentInput{Filename: "clipboard-screenshot.png", MIMEType: "image/png", Data: data}, true, nil
 		}
-		if data, err := exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-o").Output(); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		data, err = readBoundedCommandOutput(ctx, policy.MaxTextBytes, "xclip", "-selection", "clipboard", "-o")
+		if isAttachmentOversizeErr(err) {
+			return AttachmentInput{}, false, err
+		}
+		if err == nil && len(bytes.TrimSpace(data)) > 0 {
 			return AttachmentInput{Filename: "clipboard-snippet.txt", MIMEType: "text/plain", Data: data}, true, nil
 		}
 	}
