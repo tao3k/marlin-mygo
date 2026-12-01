@@ -100,8 +100,22 @@ func NewProjectionController(initial ProjectionSnapshot) *ProjectionController {
 
 func (p *ProjectionController) SetSnapshot(snap ProjectionSnapshot) {
 	p.mu.Lock()
+	if snap.FormalReview == nil && p.snap.FormalReview != nil {
+		snap.FormalReview = p.snap.FormalReview
+	}
 	p.snap = snap
 	p.normalizeSelectionsLocked()
+	p.mu.Unlock()
+}
+
+// SetFormalReview updates the read-only Aitia Formal Review snapshot without
+// disturbing live GraphNodes, DiffFiles, or Processes projections.
+func (p *ProjectionController) SetFormalReview(review *AitiaReviewSnapshotView) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.snap.FormalReview = review.Clone()
 	p.mu.Unlock()
 }
 

@@ -26,13 +26,18 @@
     agent-defense-g2 = {
       enable = true;
       name = "agent-defense-g2";
-      description = "Audit staged production Go files against G2 AI anti-defensive-programming rules";
+      description = "Audit staged production Go files against G2 AI anti-defensive-programming rules (Scheme-first via aitia)";
       entry = toString (
         pkgs.writeShellScript "marlin-mygo-agent-defense-g2" ''
           set -euo pipefail
+          AITIA_CLI="''${AITIA_BIN:-$HOME/.local/bin/aitia}"
+          if [ -x "$AITIA_CLI" ]; then
+            exec env -u GERBIL_LOADPATH -u GERBIL_PATH -u GERBIL_HOME \
+              "$AITIA_CLI" sidecar audit-diff --repo . --staged --format agent-feedback
+          fi
           CLI="''${DE_AGENT_DEFENSE_AUDIT_CLI:-$HOME/ghq/github.com/hardenedlinux/deterministic-engineering-qnt/packages/agent-defense-audit/src/agent-defense-audit.ts}"
           if [ ! -f "$CLI" ]; then
-            echo "SKIP agent-defense-g2: CLI not found at $CLI (set DE_AGENT_DEFENSE_AUDIT_CLI)" >&2
+            echo "SKIP agent-defense-g2: neither native aitia ($AITIA_CLI) nor fallback shim ($CLI) found" >&2
             exit 0
           fi
           exec ${pkgs.bun}/bin/bun "$CLI" "$@"

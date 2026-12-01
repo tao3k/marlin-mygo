@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	projectionv1 "github.com/tao3k/marlin-mygo/gen/marlin/projection/v1"
+	uiv1 "github.com/tao3k/marlin-mygo/gen/marlin/ui/v1"
 	"github.com/tao3k/marlin-mygo/runtime/mygoshell"
 )
 
@@ -62,6 +63,78 @@ func QueryAitiaReviewSnapshot(
 		return nil, fmt.Errorf("grpcwire: query magit.aitia-review failed: %w", err)
 	}
 	return ProjectAitiaReviewRecords(resp.GetRecords())
+}
+
+// RefreshProjectionAitiaReview fetches the latest fail-closed Aitia Formal Review
+// snapshot from `ProjectionQueryService` and publishes it into `ctrl` without
+// disturbing live GraphNodes, DiffFiles, or Processes surfaces.
+func RefreshProjectionAitiaReview(
+	ctx context.Context,
+	target *Target,
+	projectID string,
+	repoArg string,
+	ctrl *mygoshell.ProjectionController,
+) (*mygoshell.AitiaReviewSnapshotView, error) {
+	snap, err := QueryAitiaReviewSnapshot(ctx, target, projectID, repoArg)
+	if err != nil {
+		return nil, err
+	}
+	if ctrl != nil {
+		ctrl.SetFormalReview(snap)
+	}
+	return snap, nil
+}
+
+// RecordHumanWitnessDisposition persists an explicit human disposition on a
+// confirmed concrete repro witness through `UiWorkbenchService.DispatchUiEvent`
+// (`magit.audit.record <witnessID>|human|<verdict>|<rationale>`).
+func RecordHumanWitnessDisposition(
+	ctx context.Context,
+	target *Target,
+	sessionID string,
+	witnessID string,
+	verdict string,
+	rationale string,
+) error {
+	if target == nil || target.UI() == nil {
+		return errors.New("grpcwire: nil UI target for human witness disposition")
+	}
+	cleanWitness, err := sanitizeAuditPipeField(witnessID, "witnessID")
+	if err != nil {
+		return err
+	}
+	cleanVerdict, err := sanitizeAuditPipeField(verdict, "verdict")
+	if err != nil {
+		return err
+	}
+	cleanRationale, err := sanitizeAuditPipeField(rationale, "rationale")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = "default"
+	}
+	cmd := fmt.Sprintf("magit.audit.record %s|human|%s|%s", cleanWitness, cleanVerdict, cleanRationale)
+	if _, err := target.UI().DispatchUiEvent(ctx, &uiv1.DispatchUiEventRequest{
+		SessionId: sessionID,
+		Event: &uiv1.DispatchUiEventRequest_RecordCommand{
+			RecordCommand: cmd,
+		},
+	}); err != nil {
+		return fmt.Errorf("grpcwire: dispatch human witness disposition failed: %w", err)
+	}
+	return nil
+}
+
+func sanitizeAuditPipeField(raw string, label string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 256 {
+		return "", fmt.Errorf("grpcwire: invalid %s length", label)
+	}
+	if strings.ContainsAny(trimmed, "|\n\r\x00") {
+		return "", fmt.Errorf("grpcwire: forbidden delimiter character in %s", label)
+	}
+	return trimmed, nil
 }
 
 // ProjectAitiaReviewRecords decodes `aitia.review.step`, `aitia.formal.overlay`,

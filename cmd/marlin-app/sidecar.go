@@ -412,6 +412,46 @@ func wireLiveSession(
 			})
 		}
 	}
+	if app.Projection != nil {
+		app.Projection.OnHumanDisposition = func(witnessID, verdict string) {
+			go func() {
+				cur := provider.CurrentTarget()
+				if err := grpcwire.RecordHumanWitnessDisposition(
+					ctx,
+					cur,
+					cfg.sessionID,
+					witnessID,
+					verdict,
+					"confirmed via MyGo Formal Review UI",
+				); err != nil {
+					if app.Notifications != nil {
+						_, _ = app.Notifications.Center.Publish(notify.NotificationSpec{
+							Severity: notify.SeverityError,
+							Source:   notify.SourceHost,
+							Title:    "Human Witness Disposition Failed",
+							Message:  err.Error(),
+						})
+					}
+					markDirty()
+					return
+				}
+				if _, refreshErr := grpcwire.RefreshProjectionAitiaReview(ctx, cur, "default", "", app.Projection); refreshErr != nil && app.Notifications != nil {
+					_, _ = app.Notifications.Center.Publish(notify.NotificationSpec{
+						Severity: notify.SeverityWarning,
+						Source:   notify.SourceHost,
+						Title:    "Formal Review Refresh Pending",
+						Message:  refreshErr.Error(),
+					})
+				}
+				markDirty()
+			}()
+		}
+		go func() {
+			if _, err := grpcwire.RefreshProjectionAitiaReview(ctx, provider.CurrentTarget(), "default", "", app.Projection); err == nil {
+				markDirty()
+			}
+		}()
+	}
 	app.OnGateDecision = func(gateID string, approve bool) {
 		if approve {
 			_, _ = liveDriver.ApproveGateOnce(ctx, gateID, "call-"+gateID, "ui-approve-"+gateID)

@@ -5,10 +5,20 @@
 package grpcwire
 
 import (
+	"context"
 	"errors"
+	"net"
+	"sync"
 	"testing"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/tao3k/marlin-mygo/control/transport"
 	projectionv1 "github.com/tao3k/marlin-mygo/gen/marlin/projection/v1"
+	uiv1 "github.com/tao3k/marlin-mygo/gen/marlin/ui/v1"
+	"github.com/tao3k/marlin-mygo/runtime/mygoshell"
 )
 
 func TestProjectAitiaReviewRecordsDecodesITFAndWitnessBucketsFailClosed(t *testing.T) {
@@ -157,5 +167,140 @@ func TestProjectAitiaReviewRecordsDecodesITFAndWitnessBucketsFailClosed(t *testi
 	}
 	if _, err := ProjectAitiaReviewRecords(badBucket); !errors.Is(err, ErrAitiaInvalidWitnessBucket) {
 		t.Fatalf("expected ErrAitiaInvalidWitnessBucket, got %v", err)
+	}
+}
+
+type fakeAitiaReviewBackend struct {
+	projectionv1.UnimplementedProjectionQueryServiceServer
+	uiv1.UnimplementedUiWorkbenchServiceServer
+	mu               sync.Mutex
+	lastQuery        string
+	lastSecretMode   projectionv1.SecretVisibility
+	lastDispatchedUI string
+}
+
+func (f *fakeAitiaReviewBackend) QueryProjectGraph(_ context.Context, req *projectionv1.QueryProjectGraphRequest) (*projectionv1.QueryProjectGraphResponse, error) {
+	f.mu.Lock()
+	f.lastQuery = req.GetQuery()
+	f.lastSecretMode = req.GetSecretVisibility()
+	f.mu.Unlock()
+	itf := "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	return &projectionv1.QueryProjectGraphResponse{
+		Records: []*projectionv1.GraphRecordView{
+			{
+				RecordId: "aitia-review:sha256:ctx-grpc",
+				Surface:  projectionv1.GraphVisibleSurface_GRAPH_VISIBLE_SURFACE_EVIDENCE,
+				Kind:     "aitia.review.step",
+				Facets: map[string]string{
+					"choice_status":              "unique-deduction",
+					"world_count":                "1",
+					"admissible":                 "false",
+					"action_authorized":          "false",
+					"human_disposition_required": "true",
+					"context_digest":             "sha256:ctx-grpc",
+				},
+			},
+			{
+				RecordId: "aitia-formal-overlay:quint",
+				Surface:  projectionv1.GraphVisibleSurface_GRAPH_VISIBLE_SURFACE_EVIDENCE,
+				Kind:     "aitia.formal.overlay",
+				Facets: map[string]string{
+					"tool":                        "quint",
+					"passed":                      "true",
+					"countermodel_verified":       "true",
+					"itf_counterexample_captured": "true",
+					"itf_step_count":              "4",
+					"itf_trace_digest":            itf,
+				},
+			},
+			{
+				RecordId: "aitia-repro-witness:confirmed:wit-grpc-01",
+				Surface:  projectionv1.GraphVisibleSurface_GRAPH_VISIBLE_SURFACE_EVIDENCE,
+				Kind:     "aitia.repro.witness",
+				Facets: map[string]string{
+					"witness_id":        "wit-grpc-01",
+					"bucket":            "confirmed",
+					"context_digest":    "sha256:ctx-grpc",
+					"itf_trace_digest":  itf,
+					"action_authorized": "false",
+				},
+			},
+		},
+	}, nil
+}
+
+func (f *fakeAitiaReviewBackend) DispatchUiEvent(_ context.Context, req *uiv1.DispatchUiEventRequest) (*uiv1.DispatchUiEventResponse, error) {
+	f.mu.Lock()
+	f.lastDispatchedUI = req.GetRecordCommand()
+	f.mu.Unlock()
+	return &uiv1.DispatchUiEventResponse{}, nil
+}
+
+func TestRefreshProjectionAitiaReviewAndRecordHumanDispositionOverGRPC(t *testing.T) {
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	fake := &fakeAitiaReviewBackend{}
+	projectionv1.RegisterProjectionQueryServiceServer(srv, fake)
+	uiv1.RegisterUiWorkbenchServiceServer(srv, fake)
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	target, err := Dial(DialConfig{
+		ID:      "fake-aitia-review",
+		Mode:    transport.ModeLocalSidecar,
+		Address: "passthrough:///bufnet",
+		DialOptions: []grpc.DialOption{
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+
+	ctrl := mygoshell.NewProjectionController(mygoshell.ProjectionSnapshot{
+		GraphNodes: []mygoshell.GraphNodeReceiptView{{NodeID: "n1", Kind: "planner", Phase: "succeeded"}},
+	})
+	ctx := context.Background()
+	snap, err := RefreshProjectionAitiaReview(ctx, target, "default", "", ctrl)
+	if err != nil {
+		t.Fatalf("RefreshProjectionAitiaReview failed: %v", err)
+	}
+	if snap.ActionAuthorized || len(snap.ReproWitnesses) != 1 || snap.ReproWitnesses[0].WitnessID != "wit-grpc-01" {
+		t.Fatalf("unexpected live snapshot: %+v", snap)
+	}
+	// Existing GraphNodes MUST be preserved when SetFormalReview updates FormalReview.
+	combined := ctrl.Snapshot()
+	if len(combined.GraphNodes) != 1 || combined.FormalReview == nil || len(combined.FormalReview.Overlays) != 1 {
+		t.Fatalf("expected GraphNodes preserved alongside FormalReview, got %+v", combined)
+	}
+
+	fake.mu.Lock()
+	gotQuery := fake.lastQuery
+	gotSecret := fake.lastSecretMode
+	fake.mu.Unlock()
+	if gotQuery != "magit.aitia-review" {
+		t.Fatalf("expected magit.aitia-review query, got %q", gotQuery)
+	}
+	if gotSecret != projectionv1.SecretVisibility_SECRET_VISIBILITY_DENIED {
+		t.Fatalf("expected SECRET_VISIBILITY_DENIED, got %v", gotSecret)
+	}
+
+	// Dispatch explicit human confirmation back to UiWorkbenchService.
+	if err := RecordHumanWitnessDisposition(ctx, target, "sess-1", "wit-grpc-01", "confirmed-by-human", "verified live"); err != nil {
+		t.Fatalf("RecordHumanWitnessDisposition failed: %v", err)
+	}
+	fake.mu.Lock()
+	gotCmd := fake.lastDispatchedUI
+	fake.mu.Unlock()
+	wantCmd := "magit.audit.record wit-grpc-01|human|confirmed-by-human|verified live"
+	if gotCmd != wantCmd {
+		t.Fatalf("expected dispatched command %q, got %q", wantCmd, gotCmd)
+	}
+
+	// Delimiter injection in witnessID/verdict/rationale MUST fail closed.
+	if err := RecordHumanWitnessDisposition(ctx, target, "sess-1", "wit|inject", "confirmed", "ok"); err == nil {
+		t.Fatal("expected pipe delimiter injection to fail closed")
 	}
 }
