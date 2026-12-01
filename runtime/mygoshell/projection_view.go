@@ -18,9 +18,10 @@ import (
 type ProjectionTab string
 
 const (
-	ProjectionTabGraph     ProjectionTab = "graph"
-	ProjectionTabDiff      ProjectionTab = "diff"
-	ProjectionTabProcesses ProjectionTab = "processes"
+	ProjectionTabGraph        ProjectionTab = "graph"
+	ProjectionTabDiff         ProjectionTab = "diff"
+	ProjectionTabProcesses    ProjectionTab = "processes"
+	ProjectionTabFormalReview ProjectionTab = "formal-review"
 )
 
 // GraphNodeReceiptView projects one typed per-node execution receipt from
@@ -59,30 +60,33 @@ type ManagedProcessView struct {
 // ProjectionSnapshot is an immutable, secret-free point-in-time view of all
 // three marlin.projection.v1 surfaces rendered at 120Hz on native GPU UI.
 type ProjectionSnapshot struct {
-	GraphNodes []GraphNodeReceiptView
-	DiffFiles  []WorkspaceDiffFileView
-	Processes  []ManagedProcessView
+	GraphNodes   []GraphNodeReceiptView
+	DiffFiles    []WorkspaceDiffFileView
+	Processes    []ManagedProcessView
+	FormalReview *AitiaReviewSnapshotView
 }
 
 // ProjectionController manages thread-safe projection state and selection for
 // the Tier-0 native GPU Projection Inspector drawer (0 MB WebView RAM).
 type ProjectionController struct {
-	mu               sync.RWMutex
-	snap             ProjectionSnapshot
-	activeTab        ProjectionTab
-	selectedNodeID   string
-	selectedDiffPath string
-	selectedProcID   string
-	diffSplitMode    bool
-	diffFilter       string
-	procFilter       string
-	lastCopiedID     string
+	mu                  sync.RWMutex
+	snap                ProjectionSnapshot
+	activeTab           ProjectionTab
+	selectedNodeID      string
+	selectedDiffPath    string
+	selectedProcID      string
+	diffSplitMode       bool
+	diffFilter          string
+	procFilter          string
+	reviewWitnessFilter string
+	lastCopiedID        string
 
 	// Thin interactive callbacks bridging read-only projections straight into the Composer.
 	OnMentionFile       func(path string)
 	OnAttachDiff        func(file WorkspaceDiffFileView)
 	OnAttachProcessLogs func(proc ManagedProcessView)
 	OnCopyText          func(text string)
+	OnHumanDisposition  func(witnessID, verdict string)
 }
 
 func NewProjectionController(initial ProjectionSnapshot) *ProjectionController {
@@ -110,9 +114,10 @@ func (p *ProjectionController) Snapshot() ProjectionSnapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return ProjectionSnapshot{
-		GraphNodes: append([]GraphNodeReceiptView(nil), p.snap.GraphNodes...),
-		DiffFiles:  append([]WorkspaceDiffFileView(nil), p.snap.DiffFiles...),
-		Processes:  append([]ManagedProcessView(nil), p.snap.Processes...),
+		GraphNodes:   append([]GraphNodeReceiptView(nil), p.snap.GraphNodes...),
+		DiffFiles:    append([]WorkspaceDiffFileView(nil), p.snap.DiffFiles...),
+		Processes:    append([]ManagedProcessView(nil), p.snap.Processes...),
+		FormalReview: p.snap.FormalReview.Clone(),
 	}
 }
 
@@ -205,6 +210,7 @@ func (p *ProjectionController) Render(c *ui.Context, t *ui.Theme, onClose func()
 			{ID: string(ProjectionTabGraph), Label: fmt.Sprintf("Graph Receipts (%d)", len(snap.GraphNodes))},
 			{ID: string(ProjectionTabDiff), Label: fmt.Sprintf("Workspace Diff (%d)", len(snap.DiffFiles))},
 			{ID: string(ProjectionTabProcesses), Label: fmt.Sprintf("Processes (%d)", len(snap.Processes))},
+			{ID: string(ProjectionTabFormalReview), Label: fmt.Sprintf("Formal Review (%d)", snap.FormalReview.EvidenceCount())},
 		}, string(tab), dt, true); chosen != "" {
 			p.SetActiveTab(ProjectionTab(chosen))
 		}
@@ -214,6 +220,8 @@ func (p *ProjectionController) Render(c *ui.Context, t *ui.Theme, onClose func()
 			p.renderDiffSurface(c, t, dt, snap.DiffFiles, selDiff)
 		case ProjectionTabProcesses:
 			p.renderProcessSurface(c, t, dt, snap.Processes, selProc)
+		case ProjectionTabFormalReview:
+			p.renderFormalReviewSurface(c, t, dt, snap.FormalReview)
 		default:
 			p.renderGraphSurface(c, t, dt, snap.GraphNodes, selNode)
 		}
