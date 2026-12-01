@@ -180,11 +180,14 @@ func (b *ExecutionBreaker) AcquireToolLease(agentID, toolName string) (ToolLease
 	return lease, nil
 }
 
-// CancelLease removes an aborted or stale in-flight lease without consuming budget.
+// CancelLease removes an active aborted or stale in-flight lease without consuming budget.
+// Unknown or empty lease IDs are ignored so callers cannot pollute consumedLeases unboundedly.
 func (b *ExecutionBreaker) CancelLease(leaseID string) {
 	b.mu.Lock()
-	delete(b.activeLeases, leaseID)
-	b.consumedLeases[leaseID] = true
+	if _, active := b.activeLeases[leaseID]; active {
+		delete(b.activeLeases, leaseID)
+		b.consumedLeases[leaseID] = true
+	}
 	b.mu.Unlock()
 }
 
